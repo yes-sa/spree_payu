@@ -27,6 +27,10 @@ module Spree
       false
     end
 
+    # Spree::Payment#process! calls this on an auto-capture gateway, so without
+    # it adding a PayU payment in the admin raises NoMethodError. PayU is a
+    # redirect gateway — the money moves when the buyer pays the link — so the
+    # charge itself is a no-op and the payment is simply marked as created.
     def purchase(_amount, _source, _options = {})
       billing_response(true, 'PayU payment created')
     end
