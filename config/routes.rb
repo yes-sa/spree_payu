@@ -1,9 +1,9 @@
 Spree::Core::Engine.add_routes do
   # PayU notifications (notifyUrl). Same paths as 5.x: every PayU order already
   # registered carries one of them.
-  post '/gateway/payu/comeback/:gateway_id/:order_id' => 'spree_payu/notifications#create', as: :payu_comeback
-  post '/gateway/payu_installment/comeback/:gateway_id/:order_id' => 'spree_payu/notifications#create', as: :payu_installment_comeback
-  post '/gateway/paypo/comeback/:gateway_id/:order_id' => 'spree_payu/notifications#create', as: :paypo_comeback
+  post '/gateway/payu/comeback/:gateway_id/:order_id' => 'payu_notifications#create', as: :payu_comeback
+  post '/gateway/payu_installment/comeback/:gateway_id/:order_id' => 'payu_notifications#create', as: :payu_installment_comeback
+  post '/gateway/paypo/comeback/:gateway_id/:order_id' => 'payu_notifications#create', as: :paypo_comeback
 
   namespace :api, defaults: { format: 'json' } do
     namespace :v3 do

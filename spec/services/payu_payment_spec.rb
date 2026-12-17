@@ -1,57 +1,77 @@
-require_relative '../payu_spec_helper'
+# frozen_string_literal: true
+
+require 'spec_helper'
 
 RSpec.describe PayuPayment do
   subject(:payu) { described_class.new(payment) }
 
-  let(:stored) { {} }
-  let(:payment_state) { 'checkout' }
-  let(:gateway) { spy('Spree::Gateway::Payu') }
+  let(:payu_method) { create(:payu_payment_method) }
+  let(:payment_status) { 'checkout' }
+  let(:payment) { create(:payment, payment_method: payu_method, status: payment_status, response_code: nil) }
+  # The very instance PayuPayment reaches through the payment.
+  let(:gateway) { payment.payment_method }
 
-  let(:payment) do
-    instance_double('Spree::Payment').tap do |payment|
-      allow(payment).to receive(:state) { payment_state }
-      allow(payment).to receive(:payment_method) { gateway }
-      allow(payment).to receive(:get_metafield) { |key| stored.key?(key) ? double(value: stored[key]) : nil }
-      allow(payment).to receive(:set_metafield) { |key, value| stored[key] = value }
-    end
+  def store(values)
+    PayuMetafield.write(payment, values)
+    payment.reload
   end
 
-  before { stub_const('Sentry', spy('Sentry')) }
-
   describe 'reading' do
-    it 'exposes the payu metafields under domain names' do
-      stored.merge!(
-        'payu.token' => 'ORD1',
-        'payu.payment_url' => 'https://payu.test/pay?x=1&lang=pl',
-        'payu.pay_method' => 'BLIK'
-      )
+    it 'exposes the payu data under domain names' do
+      store('token' => 'ORD1', 'payment_url' => 'https://payu.test/pay?x=1&lang=pl', 'pay_method' => 'BLIK')
 
       expect(payu.token).to eq('ORD1')
       expect(payu.payment_url).to eq('https://payu.test/pay?x=1&lang=pl')
       expect(payu.pay_method).to eq('BLIK')
+      expect(payu).to be_registered
     end
 
-    it 'returns nil for a metafield that was never written' do
+    it 'returns nil for data that was never written' do
       expect(payu.payment_url).to be_nil
+      expect(payu).not_to be_registered
     end
   end
 
   describe '#register' do
-    it 'stores what PayU returned when the order was registered' do
+    it 'stores what PayU returned and makes the PayU order id the response code' do
       payu.register(token: 'ORD1', payment_url: 'https://payu.test/pay?lang=pl')
 
-      expect(stored).to eq('payu.token' => 'ORD1', 'payu.payment_url' => 'https://payu.test/pay?lang=pl')
+      reloaded = Spree::Payment.find(payment.id)
+      expect(reloaded.metadata['payu']).to eq('token' => 'ORD1', 'payment_url' => 'https://payu.test/pay?lang=pl')
+      expect(reloaded.response_code).to eq('ORD1')
+    end
+  end
+
+  describe '#record_settlement' do
+    it 'keeps PayU order id, currency and amount at the top of the metadata, as 5.x private_metadata did' do
+      store('token' => 'ORD1')
+
+      payu.record_settlement(order_id: 'ORD1', currency: 'PLN', amount: '2000')
+
+      expect(Spree::Payment.find(payment.id).metadata).to include(
+        'order_id' => 'ORD1', 'currency' => 'PLN', 'amount' => '2000', 'payu' => { 'token' => 'ORD1' }
+      )
     end
   end
 
   describe '#refresh_pay_method' do
-    context 'when nothing is stored yet' do
+    it 'never asks PayU for a payment PayU does not know (no token)' do
+      allow(gateway).to receive(:fetch_transaction_pay_method)
+
+      payu.refresh_pay_method('COMPLETED')
+
+      expect(gateway).not_to have_received(:fetch_transaction_pay_method)
+    end
+
+    context 'when nothing but the token is stored yet' do
+      before { store('token' => 'ORD1') }
+
       it 'fetches and stores the pay method, whatever the status' do
         allow(gateway).to receive(:fetch_transaction_pay_method).and_return('Klarna')
 
         payu.refresh_pay_method('WAITING_FOR_CONFIRMATION')
 
-        expect(payu.pay_method).to eq('Klarna')
+        expect(described_class.new(payment.reload).pay_method).to eq('Klarna')
       end
 
       it 'stores nothing when PayU does not know the method yet, and retries later' do
@@ -62,10 +82,10 @@ RSpec.describe PayuPayment do
 
         payu.refresh_pay_method('PENDING')
         expect(payu.pay_method).to eq('BLIK')
+        expect(described_class.new(Spree::Payment.find(payment.id)).pay_method).to eq('BLIK')
       end
 
       it 'asks PayU using the token it already holds' do
-        stored['payu.token'] = 'ORD1'
         allow(gateway).to receive(:fetch_transaction_pay_method).and_return('BLIK')
 
         payu.refresh_pay_method('PENDING')
@@ -75,7 +95,10 @@ RSpec.describe PayuPayment do
     end
 
     context 'when a pay method is already stored' do
-      before { stored['payu.pay_method'] = 'Card' }
+      before do
+        store('token' => 'ORD1', 'pay_method' => 'Card')
+        allow(gateway).to receive(:fetch_transaction_pay_method)
+      end
 
       it 'leaves it alone on a non terminal status, without calling PayU' do
         payu.refresh_pay_method('PENDING')
@@ -89,7 +112,7 @@ RSpec.describe PayuPayment do
 
         payu.refresh_pay_method('COMPLETED')
 
-        expect(payu.pay_method).to eq('Apple Pay')
+        expect(described_class.new(payment.reload).pay_method).to eq('Apple Pay')
       end
 
       it 'refreshes it on CANCELED too' do
@@ -97,11 +120,11 @@ RSpec.describe PayuPayment do
 
         payu.refresh_pay_method('CANCELED')
 
-        expect(payu.pay_method).to eq('Google Pay')
+        expect(described_class.new(payment.reload).pay_method).to eq('Google Pay')
       end
 
       context 'when the payment has already left checkout' do
-        let(:payment_state) { 'completed' }
+        let(:payment_status) { 'completed' }
 
         it 'ignores a duplicate terminal notification, without calling PayU' do
           payu.refresh_pay_method('COMPLETED')
@@ -113,12 +136,14 @@ RSpec.describe PayuPayment do
     end
 
     context 'when storing blows up' do
-      it 'reports to Sentry instead of stopping the transaction from being verified' do
+      it 'reports instead of stopping the transaction from being verified' do
+        store('token' => 'ORD1')
         allow(gateway).to receive(:fetch_transaction_pay_method).and_return('BLIK')
-        allow(payment).to receive(:set_metafield).and_raise(StandardError, 'metafield definition invalid')
+        allow(PayuMetafield).to receive(:write).and_raise(StandardError, 'metadata invalid')
+        allow(SpreePayu).to receive(:report)
 
         expect { payu.refresh_pay_method('COMPLETED') }.not_to raise_error
-        expect(Sentry).to have_received(:capture_exception).once
+        expect(SpreePayu).to have_received(:report).once
       end
     end
   end

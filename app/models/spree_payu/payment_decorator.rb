@@ -35,7 +35,9 @@ module SpreePayu
         return unless defined?(Spree::CustomField)
 
         payu_methods = Spree::PaymentMethod.unscoped.where(type: SpreePayu::PAYMENT_METHOD_CLASS_NAMES).select(:id)
-        where(payment_method_id: payu_methods).with_custom_field_key_value(PayuMetafield::TOKEN.full_key, token.to_s).reorder(:id).first
+        payment = where(payment_method_id: payu_methods).with_custom_field_key_value(PayuMetafield::TOKEN.full_key, token.to_s).reorder(:id).first
+        payment&.payu&.adopt_legacy_custom_fields!
+        payment
       rescue ActiveRecord::StatementInvalid
         nil
       end
@@ -57,7 +59,8 @@ module SpreePayu
     private
 
     def register_at_payu_on_create?
-      payu_payment? && order_id.present? && order&.completed? && !has_invalid_status?
+      !SpreePayu::DeferredRegistration.active? && payu_payment? && order_id.present? && order&.completed? &&
+        !has_invalid_status?
     end
 
     def register_at_payu

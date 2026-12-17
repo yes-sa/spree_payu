@@ -76,25 +76,30 @@ module SpreePayu
       nil
     end
 
-    # The new payment is written in one transaction; PayU is called only after
-    # it committed (RegisterPayment), so a rollback never leaves an orphan
-    # order at PayU.
+    # The new payment is saved first and PayU is called only after it
+    # committed (RegisterPayment), so a rollback never leaves an orphan order at
+    # PayU. When PayU gives no payment page the new payment is removed and the
+    # earlier ones stay as they were - what the 5.x transaction rollback did.
     def create_gateway_payment!(payment_method)
-      payment = nil
-
-      ::Spree::Payment.transaction do
-        invalidate_unfinished_payments!
-        payment = order.payments.create!(payment_method: payment_method, amount: order.outstanding_balance)
-        payment.pend!
+      payment = DeferredRegistration.during do
+        ::Spree::Payment.transaction do
+          order.payments.create!(payment_method: payment_method, amount: order.outstanding_balance).tap(&:pend!)
+        end
       end
 
       url = RegisterPayment.call(payment: payment)
+      if url.blank?
+        payment.destroy!
+        return
+      end
+
+      invalidate_unfinished_payments!(except: payment)
       SpreePayu::OrderRefresh.call(order.reload)
       url
     end
 
-    def invalidate_unfinished_payments!
-      order.payments.where(status: SpreePayu.config.awaiting_statuses).find_each(&:invalidate!)
+    def invalidate_unfinished_payments!(except:)
+      order.payments.where(status: SpreePayu.config.awaiting_statuses).where.not(id: except.id).find_each(&:invalidate!)
     end
 
     def success(redirect_url)

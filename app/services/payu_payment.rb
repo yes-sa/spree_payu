@@ -45,6 +45,23 @@ class PayuPayment
     end
   end
 
+  # Copies the 5.x custom fields (payu.token, payu.payment_url, payu.pay_method)
+  # of a payment not yet moved by spree_payu:metadata:backfill into metadata, and
+  # the PayU order id into response_code. Values already in metadata win.
+  def adopt_legacy_custom_fields!
+    return self unless payment.persisted? && payment.respond_to?(:get_custom_field)
+
+    stored = payment.metadata.to_h.deep_stringify_keys.fetch(PayuMetafield::NAMESPACE, {}).to_h
+    legacy = PayuMetafield::ALL.each_with_object({}) do |field, values|
+      value = payment.get_custom_field(field.full_key)&.value
+      values[field.key] = value.to_s.strip if value.present? && stored[field.key].blank?
+    end
+    PayuMetafield.write(payment, legacy) if legacy.any?
+    token = legacy[PayuMetafield::TOKEN.key]
+    payment.update_columns(response_code: token) if token.present? && payment.response_code.blank?
+    self
+  end
+
   # Fetches the pay method from PayU when none is stored, or when this is the
   # notification carrying the final one. A bookkeeping failure here must never
   # stop the transaction from being verified.
@@ -61,6 +78,7 @@ class PayuPayment
   attr_reader :payment
 
   def refresh_pay_method?(payu_status)
+    return false if token.blank?
     return true if pay_method.blank?
 
     payment.status == 'checkout' && TERMINAL_STATUSES.include?(payu_status)

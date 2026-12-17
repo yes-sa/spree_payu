@@ -91,7 +91,7 @@ module Spree
             def render_payu_error(code)
               render_error(
                 code: "payu_#{code}",
-                message: Spree.t("payu.errors.#{code}", default: code.to_s.humanize),
+                message: I18n.t("spree.payu.errors.#{code}", default: code.to_s.humanize),
                 status: :unprocessable_content
               )
             end

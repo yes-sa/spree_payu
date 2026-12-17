@@ -1,30 +1,58 @@
-# This file is copied to ~/spec when you run 'ruby script/generate rspec'
-# from the project root directory.
-ENV["RAILS_ENV"] ||= 'test'
-require File.expand_path("../../../config/environment", __FILE__)
-require 'rspec/rails'
+# frozen_string_literal: true
 
-# Requires supporting files with custom matchers and macros, etc,
-# in ./support/ and its subdirectories.
-Dir["#{File.dirname(__FILE__)}/support/**/*.rb"].each {|f| require f}
+ENV['RAILS_ENV'] = 'test'
+
+require File.expand_path('dummy/config/environment.rb', __dir__)
+
+require 'rspec/rails'
+require 'database_cleaner/active_record'
+require 'factory_bot'
+require 'ffaker'
+require 'webmock/rspec'
+
+require 'spree/testing_support/factories'
+require 'spree/testing_support/store'
+require 'spree/testing_support/preferences'
+require 'spree/api/testing_support/factories'
+require 'spree/api/testing_support/v3/base'
+require 'spree_payu/testing_support/factories'
+
+# No request ever leaves for PayU: every PayU call in this suite is stubbed.
+WebMock.disable_net_connect!(allow_localhost: true)
+
+Dir[File.join(__dir__, 'support/**/*.rb')].sort.each { |f| require f }
 
 RSpec.configure do |config|
-  # == Mock Framework
-  #
-  # If you prefer to use mocha, flexmock or RR, uncomment the appropriate line:
-  #
-  # config.mock_with :mocha
-  # config.mock_with :flexmock
-  # config.mock_with :rr
-  config.mock_with :rspec
+  config.disable_monkey_patching!
+  config.order = :random
+  config.infer_spec_type_from_file_location!
+  config.use_transactional_fixtures = false
 
-  config.fixture_path = "#{::Rails.root}/spec/fixtures"
+  config.include FactoryBot::Syntax::Methods
+  config.include Spree::TestingSupport::Preferences
+  config.include ActiveSupport::Testing::TimeHelpers
+  config.include ActiveJob::TestHelper
 
-  #config.include Devise::TestHelpers, :type => :controller
-  # If you're not using ActiveRecord, or you'd prefer not to run each of your
-  # examples within a transaction, comment the following line or assign false
-  # instead of true.
-  config.use_transactional_fixtures = true
+  config.before(:suite) do
+    DatabaseCleaner.clean_with(:truncation)
+  end
+
+  config.before do |example|
+    DatabaseCleaner.strategy = example.metadata[:truncation] ? :truncation : :transaction
+    DatabaseCleaner.start
+  end
+
+  config.after do
+    DatabaseCleaner.clean
+  end
+
+  # Every payment method in the shop is offered only with the delivery methods
+  # listed in its delivery_method_ids (SpreePayu::PaymentMethodDecorator), which
+  # Spree also checks when a payment is created. Specs about anything else
+  # create payments freely; specs tagged :availability exercise the rule.
+  config.before do |example|
+    next if example.metadata[:availability]
+
+    allow_any_instance_of(Spree::Payment).to receive(:payment_method_available_for_order)
+  end
 end
-
-@configuration ||= AppConfiguration.find_or_create_by_name("Default configuration")
