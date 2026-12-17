@@ -5,3 +5,10 @@ en:
     redirect_to_payment: 'Redirect to payment'
     pay_method: 'Pay method'
     unknown: 'Unknown'
+  spree:
+    payu:
+      errors:
+        no_awaiting_payment: 'This order has no PayU payment waiting to be paid.'
+        payment_redirect_missing: 'PayU did not return a payment page. Please try again.'
+        unavailable: 'Paying again is not available for this order.'
+        error: 'The payment could not be started. Please try again.'

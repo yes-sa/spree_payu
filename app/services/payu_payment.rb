@@ -1,5 +1,5 @@
-# A payment seen through the PayU integration. Reads and writes the payu
-# metafields and owns the rule for when the pay method is final.
+# A payment seen through the PayU integration. Reads and writes the PayU data
+# kept on the payment and owns the rule for when the pay method is final.
 class PayuPayment
   # Statuses on which PayU knows the final pay method
   TERMINAL_STATUSES = %w[COMPLETED CANCELED].freeze
@@ -20,11 +20,29 @@ class PayuPayment
     PayuMetafield::PAY_METHOD.read_from(payment)
   end
 
-  # Stores what PayU returned when the order was registered.
+  # Whether PayU already holds an order for this payment.
+  def registered?
+    token.present? && payment_url.present?
+  end
+
+  # Stores what PayU returned when the order was registered. The PayU order id
+  # also becomes the payment's response_code, the gateway reference Spree 6 and
+  # its Admin API show for a payment.
   def register(token:, payment_url:)
-    PayuMetafield::TOKEN.write_to(payment, token)
-    PayuMetafield::PAYMENT_URL.write_to(payment, payment_url)
+    PayuMetafield.write(payment, PayuMetafield::TOKEN.key => token, PayuMetafield::PAYMENT_URL.key => payment_url)
+    payment.update_columns(response_code: token) if token.present? && payment.persisted? && payment.response_code.blank?
     self
+  end
+
+  # What 5.x kept in private_metadata after a notification: PayU's order id,
+  # currency and amount (in hundredths), at the top level of the metadata.
+  def record_settlement(order_id:, currency:, amount:)
+    return unless payment.persisted?
+
+    payment.class.transaction do
+      fresh = payment.class.unscoped.lock.where(id: payment.id).pick(:metadata).to_h.deep_stringify_keys
+      payment.update_columns(metadata: fresh.merge('order_id' => order_id, 'currency' => currency, 'amount' => amount))
+    end
   end
 
   # Fetches the pay method from PayU when none is stored, or when this is the
@@ -35,7 +53,7 @@ class PayuPayment
 
     PayuMetafield::PAY_METHOD.write_to(payment, fetch_pay_method)
   rescue StandardError => e
-    Sentry.capture_exception(e)
+    report(e)
   end
 
   private
@@ -45,10 +63,18 @@ class PayuPayment
   def refresh_pay_method?(payu_status)
     return true if pay_method.blank?
 
-    payment.state == 'checkout' && TERMINAL_STATUSES.include?(payu_status)
+    payment.status == 'checkout' && TERMINAL_STATUSES.include?(payu_status)
   end
 
   def fetch_pay_method
     payment.payment_method.fetch_transaction_pay_method(token)
+  end
+
+  def report(error)
+    if defined?(SpreePayu) && SpreePayu.respond_to?(:report)
+      SpreePayu.report(error, payment_id: payment.try(:id))
+    elsif defined?(Sentry)
+      Sentry.capture_exception(error)
+    end
   end
 end

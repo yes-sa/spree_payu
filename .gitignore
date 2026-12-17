@@ -28,3 +28,8 @@
 .idea/
 
 
+
+# Spree 6 dummy app (rake test_app)
+/spec/dummy
+/coverage
+/*.gem

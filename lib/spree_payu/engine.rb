@@ -1,37 +1,24 @@
 module SpreePayu
   class Engine < Rails::Engine
     require 'spree/core'
-    require 'deface'
+
     engine_name 'spree_payu'
 
-    isolate_namespace SpreePayuGateway
-
-    config.autoload_paths += %W[#{config.root}/lib]
-    config.autoload_paths += %W[#{config.root}/app/services]
-
+    # Spree core assigns config.spree.payment_methods in its own after_initialize,
+    # which runs before this one (spree_core loads first).
     config.after_initialize do |app|
-      app.config.spree.payment_methods << Spree::Gateway::Payu
-      app.config.spree.payment_methods << Spree::Gateway::PayuInstallment
-      app.config.spree.payment_methods << Spree::Gateway::Paypo
+      SpreePayu::PAYMENT_METHOD_CLASS_NAMES.each do |class_name|
+        klass = class_name.constantize
+        app.config.spree.payment_methods << klass unless app.config.spree.payment_methods.include?(klass)
+      end
     end
 
     def self.activate
-      # if self.frontend_available?
-      #   Dir.glob(File.join(File.dirname(__FILE__), '../../app/overrides/*.rb')) do |c|
-      #     Rails.application.config.cache_classes ? require(c) : load(c)
-      #   end
-      # end
-
-      Dir.glob(File.join(File.dirname(__FILE__), '../../app/**/*_decorator*.rb')) do |c|
+      Dir.glob(File.join(File.dirname(__FILE__), '../../app/**/*_decorator*.rb')).sort.each do |c|
         Rails.configuration.cache_classes ? require(c) : load(c)
       end
     end
 
-    def self.frontend_available?
-      @@frontend_available ||= ::Rails::Engine.subclasses.map(&:instance).map{ |e| e.class.to_s }.include?('Spree::Frontend::Engine')
-    end
-
-    config.to_prepare &method(:activate).to_proc
+    config.to_prepare(&method(:activate).to_proc)
   end
-
 end

@@ -1,10 +1,12 @@
-# One PayU metafield on Spree::Payment. The instances below are the whole set,
-# so an invalid key cannot be expressed in the first place.
+# One piece of PayU data kept on a Spree::Payment. The instances below are the
+# whole set, so an invalid key cannot be expressed in the first place.
+#
+# Spree 6 keeps a payment's provider data in its private `metadata` (custom
+# fields on payments left the supported list in 6.1), so the values live under
+# metadata['payu'][key]. The 5.x custom fields ("metafields") with the same
+# `payu.<key>` names are copied there by `rake spree_payu:metadata:backfill`.
 class PayuMetafield
   NAMESPACE = 'payu'
-  RESOURCE_TYPE = 'Spree::Payment'
-  METAFIELD_TYPE = 'Spree::Metafields::ShortText'
-  DISPLAY_ON = 'both'
 
   attr_reader :key, :name
 
@@ -21,32 +23,48 @@ class PayuMetafield
 
   private_class_method :new
 
-  # Key accepted by Spree's set_metafield / get_metafield
-  # @return [String] eg. payu.token
+  # The 5.x custom field key, eg. payu.token
+  # @return [String]
   def full_key
     "#{NAMESPACE}.#{key}"
   end
 
   def read_from(payment)
-    payment.get_metafield(full_key)&.value
+    metadata = payment.metadata.to_h
+    section = metadata[NAMESPACE] || metadata[NAMESPACE.to_sym]
+    value = section.to_h.with_indifferent_access[key] if section.respond_to?(:to_h)
+    value.presence
   end
 
   # Blank values are skipped, so an unknown pay method never wipes a stored one.
   def write_to(payment, value)
     return if value.blank?
 
-    payment.set_metafield(full_key, value)
+    PayuMetafield.write(payment, key => value.to_s.strip)
   end
 
-  # Creates or refreshes the Spree::MetafieldDefinition backing this metafield.
-  def ensure_definition!
-    definition = Spree::MetafieldDefinition.find_or_initialize_by(
-      resource_type: RESOURCE_TYPE, namespace: NAMESPACE, key: key
-    )
-    definition.name = name if definition.name.blank?
-    definition.metafield_type = METAFIELD_TYPE
-    definition.display_on = DISPLAY_ON
-    definition.save!
-    definition
+  # Merges values into metadata['payu'] under a row lock, so a concurrent write
+  # to another metadata key (Spree records gateway errors there) is never lost.
+  #
+  # @param payment [Spree::Payment]
+  # @param values [Hash{String => String}]
+  def self.write(payment, values)
+    values = values.to_h.transform_keys(&:to_s).compact_blank
+    return if values.empty?
+
+    merge = lambda do |current|
+      current = current.to_h.deep_stringify_keys
+      current.merge(NAMESPACE => current[NAMESPACE].to_h.merge(values))
+    end
+
+    unless payment.persisted?
+      payment.metadata = merge.call(payment.metadata)
+      return
+    end
+
+    payment.class.transaction do
+      fresh = payment.class.unscoped.lock.where(id: payment.id).pick(:metadata)
+      payment.update_columns(metadata: merge.call(fresh))
+    end
   end
 end

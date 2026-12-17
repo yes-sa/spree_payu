@@ -1,22 +1,62 @@
 require 'faraday'
 require 'bigdecimal'
+require 'socket'
 
 module Spree
+  # PayU (REST API v2.1) as a Spree 6 payment method.
+  #
+  # The flow is the one the shop had on Spree 5 (owner ruling D4): the order is
+  # placed first, the buyer then pays on PayU's page, and PayU's notification
+  # confirms the payment. So this is a *direct* payment method in Spree 6 terms
+  # (no payment session):
+  #
+  # 1. The storefront adds a payment for this method to the cart
+  #    (POST /api/v3/store/carts/:id/payments) and completes the cart.
+  # 2. Carts::Complete processes the payment outside any DB transaction. The
+  #    method captures manually, so Spree calls #authorize, which registers the
+  #    order at PayU (POST /api/v2_1/orders) and answers success: the payment
+  #    is `pending` and the order is placed, unpaid, exactly as before.
+  # 3. The storefront reads the PayU redirect URL from
+  #    POST /api/v3/store/orders/:id/payu_payment and sends the buyer there.
+  # 4. PayU posts its notification to notifyUrl (/gateway/payu/comeback/...),
+  #    SpreePayu::ProcessNotification checks it and #verify_transaction settles
+  #    the payment (COMPLETED -> completed, CANCELED -> void).
+  #
+  # Capture, void, cancel and credit never call PayU, as on Spree 5: a refund
+  # recorded in Spree does not return money at PayU (owner ruling D4).
   class Gateway::Payu < PaymentMethod
     class GatewayPayuError < StandardError; end
 
+    # Gateway verbs receive a Spree::Money. The amounts PayU gets are computed
+    # from the order and the payment, never from this argument.
+    self.accepts_money_amounts = true
+
     preference :payu_client_id, :string
     preference :payu_pos_id, :string
-    preference :payu_second_key, :string
+    preference :payu_second_key, :password
     preference :payu_pay_methods_type, :string
     preference :payu_pay_methods_value, :string
-    preference :payu_second_key, :string
-    preference :payu_client_secret, :string
+    preference :payu_client_secret, :password
     preference :test_mode, :boolean, default: false
-    preference :return_url, :string, default: "http://localhost:3000"
-    preference :return_status_url, :string, default: "http://localhost:3000"
+    preference :return_url, :string, default: 'http://localhost:3000'
+    preference :return_status_url, :string, default: 'http://localhost:3000'
     preference :max_payment_amount, :integer
     preference :min_payment_amount, :integer
+
+    SANDBOX_HOST = 'https://secure.snd.payu.com'.freeze
+    PRODUCTION_HOST = 'https://secure.payu.com'.freeze
+
+    def self.third_party?
+      true
+    end
+
+    def provider_class
+      self.class
+    end
+
+    def payment_source_class
+      nil
+    end
 
     def payment_profiles_supported?
       false
@@ -26,18 +66,46 @@ module Spree
       false
     end
 
-    # Spree::Payment#process! calls this on an auto-capture gateway, so without
-    # it adding a PayU payment in the admin raises NoMethodError. PayU is a
-    # redirect gateway — the money moves when the buyer pays the link — so the
-    # charge itself is a no-op and the payment is simply marked as created.
-    def purchase(_amount, _source, _options = {})
+    # No Spree payment session: the order is placed before the buyer pays.
+    def session_required?
+      false
+    end
+
+    # PayU decides when the money moves, never Spree: not at placement (that
+    # would mark an unpaid order paid) and not at dispatch.
+    def resolved_capture_method
+      'manual'
+    end
+
+    # The 5.x `authorize` returned an OAuth token; it is also the gateway verb
+    # Spree 6 calls when the order is placed. Without arguments it still returns
+    # the token, so existing callers keep working.
+    def authorize(*args)
+      return access_token if args.empty?
+
+      authorize_payment(*args)
+    end
+
+    # Spree::Payments::Process calls this while completing the cart, outside any
+    # DB transaction. Registering at PayU here keeps a single PayU order per
+    # payment. A refusal from PayU does not fail the checkout: the order is
+    # placed with an unregistered pending payment, as on Spree 5, and the
+    # registration is retried when the storefront asks for the redirect URL.
+    def authorize_payment(_amount, _source = nil, options = {})
+      payment = payment_from_options(options)
+      SpreePayu::RegisterPayment.call(payment: payment) if payment
+
       billing_response(true, 'PayU payment created')
     end
 
-    def cancel(order_id, *args)
-      Rails.logger.debug("Starting cancellation for #{order_id}")
+    # Payments added by staff process through this when the method charges at
+    # once. Nothing to charge: the buyer pays the PayU link.
+    def purchase(_amount, _source = nil, _options = {})
+      billing_response(true, 'PayU payment created')
+    end
 
-      Rails.logger.debug("Spree order #{order_id} has been canceled.")
+    # Settles a payment of a canceled order. PayU is not called (as on 5.x).
+    def cancel(_response_code = nil, _payment = nil, refund: true)
       billing_response(true, 'Spree order has been canceled.')
     end
 
@@ -45,22 +113,17 @@ module Spree
       (BigDecimal(amount.to_s) * BigDecimal('100')).to_i.to_s
     end
 
-    def credit(credit_cents, payment_id, options)
-      order = options[:originator].try(:payment).try(:order)
-      payment = options[:originator].try(:payment)
-      reimbursement = options[:originator].try(:reimbursement)
-      order_number = order.try(:number)
-      order_currency = order.try(:currency)
-
+    # Refunds are recorded in Spree only; PayU is not called (as on 5.x).
+    def credit(_credit_amount, _response_code = nil, _options = {})
       billing_response(true, 'Refund successful')
     end
 
+    def api_host
+      preferred_test_mode ? SANDBOX_HOST : PRODUCTION_HOST
+    end
+
     def order_url
-      if preferred_test_mode
-        'https://secure.snd.payu.com/api/v2_1/orders'
-      else
-        'https://secure.payu.com/api/v2_1/orders'
-      end
+      "#{api_host}/api/v2_1/orders"
     end
 
     def register_order(order, payment_id, gateway_id)
@@ -70,7 +133,7 @@ module Spree
 
       conn = Faraday.new(url: order_url) do |faraday|
         faraday.adapter Faraday.default_adapter
-        faraday.request :authorization, 'Bearer', authorize
+        faraday.request :authorization, 'Bearer', access_token
       end
 
       response = conn.post do |req|
@@ -88,8 +151,8 @@ module Spree
       else
         raise GatewayPayuError, "register_order #{order.id}, payment_id: #{payment_id} failed => #{response.inspect}"
       end
-    rescue GatewayPayuError => e
-      Sentry.capture_exception(e)
+    rescue GatewayPayuError, Faraday::Error, JSON::ParserError => e
+      SpreePayu.report(e, order_id: order&.id, payment_id: payment_id)
       nil
     end
 
@@ -102,20 +165,20 @@ module Spree
                   currencyCode: order.currency,
                   totalAmount: amount(order.total),
                   products: items_payload(order.line_items),
-                  continueUrl: "#{preferred_return_url}/orders/#{order.number}",
-                  notifyUrl: "#{preferred_return_status_url}/gateway/payu/comeback/#{gateway_id}/#{order.id}",
+                  continueUrl: "#{return_base_url}/orders/#{order.number}",
+                  notifyUrl: "#{notify_base_url}/gateway/payu/comeback/#{gateway_id}/#{order.id}",
                   extOrderId: "#{order.number}|#{payment.number}",
                   buyer: {
                     email: order.email,
-                    phone: order.billing_address.phone,
-                    firstName: order.billing_address.firstname,
-                    lastName: order.billing_address.lastname,
+                    phone: order.bill_address&.phone,
+                    firstName: order.bill_address&.first_name,
+                    lastName: order.bill_address&.last_name,
                     language: language(order.store),
                     delivery: {
-                      street: order.shipping_address.address1,
-                      postalCode: order.shipping_address.zipcode,
-                      city: order.shipping_address.city,
-                      countryCode: order.shipping_address.country.iso
+                      street: order.ship_address&.address1,
+                      postalCode: order.ship_address&.postal_code,
+                      city: order.ship_address&.city,
+                      countryCode: order.ship_address&.country&.iso
                     }
                   }
                 }
@@ -145,15 +208,11 @@ module Spree
     end
 
     def authorize_url
-      if preferred_test_mode
-        'https://secure.snd.payu.com/pl/standard/user/oauth/authorize'
-      else
-        'https://secure.payu.com/pl/standard/user/oauth/authorize'
-      end
+      "#{api_host}/pl/standard/user/oauth/authorize"
     end
 
-    def authorize
-      # https://developers.payu.com/europe/api#tag/Authorize/operation/oauth
+    # https://developers.payu.com/europe/api#tag/Authorize/operation/oauth
+    def access_token
       conn = Faraday.new(url: authorize_url) do |faraday|
         faraday.adapter Faraday.default_adapter
       end
@@ -175,18 +234,25 @@ module Spree
       else
         raise GatewayPayuError, "Token: #{response.inspect}"
       end
-    rescue GatewayPayuError => e
-      Sentry.capture_exception(e)
+    rescue GatewayPayuError, Faraday::Error, JSON::ParserError => e
+      SpreePayu.report(e, payment_method_id: id)
+      nil
     end
 
     def verify_url(payu_order_id)
-      if preferred_test_mode
-        "https://secure.snd.payu.com/api/v2_1/orders/#{payu_order_id}/captures"
-      else
-        "https://secure.payu.com/api/v2_1/orders/#{payu_order_id}/captures"
-      end
+      "#{order_url}/#{payu_order_id}/captures"
     end
 
+    # Applies a PayU order status to the payment. The values must come from
+    # PayU itself (SpreePayu::FetchOrder), never from the notification body.
+    #
+    # PENDING                  nothing to do yet
+    # WAITING_FOR_CONFIRMATION confirms the order at PayU (POST .../captures);
+    #                          PayU then notifies COMPLETED
+    # COMPLETED                payment completed with the amount PayU took
+    # CANCELED                 payment void
+    #
+    # @return [Boolean] whether the status was handled
     def verify_transaction(status, payment, amount, currency, payu_order_id)
       return false if status.blank? || payment.blank? || amount.blank? || currency.blank? || payu_order_id.blank?
       return true if status == 'PENDING'
@@ -197,7 +263,7 @@ module Spree
       if status == 'WAITING_FOR_CONFIRMATION'
         conn = Faraday.new(url: verify_url(payu_order_id)) do |faraday|
           faraday.adapter Faraday.default_adapter
-          faraday.request :authorization, 'Bearer', authorize
+          faraday.request :authorization, 'Bearer', access_token
         end
 
         response = conn.post do |req|
@@ -207,57 +273,67 @@ module Spree
         if response.success?
           return true
         else
-          raise GatewayPayuError, "Verify_transaction #{payment.order.id} failed => #{response.inspect}"
+          raise GatewayPayuError, "Verify_transaction #{payment.order_id} failed => #{response.inspect}"
         end
       end
 
       if payment.can_complete? && status == 'COMPLETED'
-        payment.amount = float_amount
-        payment.complete
+        complete_payment!(payment, float_amount, payu_order_id)
       elsif status == 'CANCELED'
-        payment.cancel!
+        payment.void! if payment.can_void?
       end
 
-      private_metadata = payment.private_metadata
-      private_metadata[:order_id] = payu_order_id
-      private_metadata[:currency] = currency
-      private_metadata[:amount] = amount
-      payment.update(private_metadata: private_metadata)
+      payment.payu.record_settlement(order_id: payu_order_id, currency: currency, amount: amount)
       true
-    rescue GatewayPayuError => e
-      Sentry.capture_exception(e)
+    rescue GatewayPayuError, Faraday::Error => e
+      SpreePayu.report(e, payment_id: payment&.id, payu_order_id: payu_order_id)
       false
     end
 
     def transactions_url(payu_order_id)
-      if preferred_test_mode
-        "https://secure.snd.payu.com/api/v2_1/orders/#{payu_order_id}/transactions"
-      else
-        "https://secure.payu.com/api/v2_1/orders/#{payu_order_id}/transactions"
-      end
+      "#{order_url}/#{payu_order_id}/transactions"
     end
 
     def fetch_transaction_pay_method(payu_order_id)
       conn = Faraday.new(url: transactions_url(payu_order_id)) do |faraday|
         faraday.adapter Faraday.default_adapter
-        faraday.request :authorization, 'Bearer', authorize
+        faraday.request :authorization, 'Bearer', access_token
       end
 
       response = conn.get do |req|
         req.headers['Content-Type'] = 'application/json'
       end
-      pay_method_code = JSON.parse(response.body).dig("transactions", -1, 'payMethod', 'value')
-      payment_flow = JSON.parse(response.body).dig("transactions", -1, 'paymentFlow')
+      raise GatewayPayuError, "Fetch transaction pay method for #{payu_order_id} failed => #{response.inspect}" unless response.success?
 
-      pay_method_name = ::MethodMapperService.name_for(pay_method_code, payment_flow)
+      body = JSON.parse(response.body)
+      pay_method_code = body.dig('transactions', -1, 'payMethod', 'value')
+      payment_flow = body.dig('transactions', -1, 'paymentFlow')
 
-      if response.success?
-        pay_method_name.presence
-      else
-        raise GatewayPayuError, "Fetch transaction pay method for #{payu_order_id.id} failed => #{response.inspect}"
-      end
-    rescue GatewayPayuError => e
-      Sentry.capture_exception(e)
+      ::MethodMapperService.name_for(pay_method_code, payment_flow).presence
+    rescue GatewayPayuError, Faraday::Error, JSON::ParserError => e
+      SpreePayu.report(e, payu_order_id: payu_order_id)
+      nil
+    end
+
+    # Spree's generic webhook endpoint (POST /api/v3/webhooks/payments/:id)
+    # calls this. The notifyUrl PayU gets points at the comeback route instead,
+    # which answers PayU synchronously; this path exists so a notification sent
+    # to the generic endpoint is never lost: a bad signature answers 401, a good
+    # one is processed by a job (retried while PayU is unreachable) and
+    # acknowledged with 200.
+    def parse_webhook_event(raw_body, headers)
+      payu_order_id = (JSON.parse(raw_body.to_s).dig('order', 'orderId') rescue nil)
+      return nil if payu_order_id.blank?
+
+      payment = Spree::Payment.find_by_payu_token(payu_order_id)
+      return nil if payment.nil? || payment.payment_method_id != id
+
+      signature = headers['OpenPayU-Signature']
+      result = SpreePayu::NotificationSignature.call(header: signature, raw_body: raw_body, second_key: preferred_payu_second_key)
+      raise WebhookSignatureError, "invalid OpenPayU-Signature (#{result.reason})" unless result.valid?
+
+      SpreePayu::ProcessNotificationJob.perform_later(raw_body.to_s, signature.to_s)
+      nil
     end
 
     def language(store)
@@ -270,13 +346,15 @@ module Spree
     end
 
     def can_capture?(payment)
-      %w[checkout pending].include?(payment.state)
+      %w[checkout pending].include?(payment.status)
     end
 
     def can_void?(payment)
-      payment.state != 'void'
+      payment.status != 'void'
     end
 
+    # Staff capture from the dashboard records the payment as paid; PayU is
+    # not called (as on 5.x).
     def capture(*)
       simulated_successful_billing_response
     end
@@ -287,17 +365,42 @@ module Spree
 
     private
 
+    def return_base_url
+      SpreePayu.config.resolve_return_base_url(self)
+    end
+
+    def notify_base_url
+      SpreePayu.config.resolve_notify_base_url(self)
+    end
+
+    def payment_from_options(options)
+      prefixed_id = options.to_h.with_indifferent_access[:payment_prefixed_id]
+      return if prefixed_id.blank?
+
+      payments.find_by_prefix_id(prefixed_id)
+    end
+
+    # What 5.x did with `payment.amount = float_amount; payment.complete`: the
+    # payment takes the amount PayU reports and becomes completed, with the
+    # capture event Spree 6 counts money from. No gateway call.
+    def complete_payment!(payment, float_amount, payu_order_id)
+      payment.with_lock do
+        next unless payment.can_complete?
+
+        if payment.amount.to_d != float_amount.to_d
+          payment.skip_amount_limit = true
+          payment.update!(amount: float_amount)
+        end
+        payment.confirm!(captured: true, capture_reference: payu_order_id)
+      end
+    end
+
     def simulated_successful_billing_response
       billing_response(true, '', {}, {})
     end
 
-    # Spree 5.4 replaced ActiveMerchant::Billing::Response with Spree::PaymentResponse
     def billing_response(success, message, params = {}, options = {})
-      if defined?(Spree::PaymentResponse)
-        Spree::PaymentResponse.new(success, message, params, options)
-      else
-        ActiveMerchant::Billing::Response.new(success, message, params, options)
-      end
+      Spree::PaymentResponse.new(success, message, params, options)
     end
   end
 end

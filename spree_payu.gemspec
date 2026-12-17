@@ -6,8 +6,8 @@ Gem::Specification.new do |s|
   s.name        = 'spree_payu'
   s.version     = SpreePayuGateway.version
   s.summary     = 'PayU payment gateway for Spree'
-  s.description = 'PayU payment gateway for Spree'
-  s.required_ruby_version = '>= 3.0'
+  s.description = 'PayU payment gateway for Spree 6 (PayU, BLIK, PayU installments, PayPo)'
+  s.required_ruby_version = '>= 3.3'
   s.license     = 'BSD-3-Clause'
 
   s.metadata = {
@@ -20,17 +20,14 @@ Gem::Specification.new do |s|
   s.email             = 'support@cloudsailor.com'
   s.homepage          = 'https://github.com/cloudsailor/spree_payu'
 
-  s.files        = Dir['CHANGELOG', 'README.md', 'LICENSE', 'lib/**/*', 'app/**/*']
+  s.files        = Dir['CHANGELOG', 'README.md', 'LICENSE', 'lib/**/*', 'app/**/*', 'config/**/*', 'docs/**/*']
   s.require_path = 'lib'
   s.requirements << 'none'
 
-  s.add_dependency('deface')
-  s.add_dependency('faraday')
-  s.add_dependency('openssl')
+  s.add_dependency 'bigdecimal'
+  s.add_dependency 'faraday', '>= 2.0'
 
-  spree_version =  ['~> 5.1', '>= 5.1.4']
-  s.add_dependency 'spree_admin', spree_version
+  spree_version = '~> 6.1'
+  s.add_dependency 'spree_api', spree_version
   s.add_dependency 'spree_core', spree_version
-  s.add_dependency 'spree_auth_devise'
-  s.add_dependency  'bigdecimal'
 end

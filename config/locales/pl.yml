@@ -5,3 +5,10 @@ pl:
     redirect_to_payment: 'Przekieruj do płatności'
     pay_method: 'Opłacone przy pomocy'
     unknown: 'Nieznane'
+  spree:
+    payu:
+      errors:
+        no_awaiting_payment: 'To zamówienie nie ma płatności PayU oczekującej na zapłatę.'
+        payment_redirect_missing: 'PayU nie zwróciło strony płatności. Spróbuj ponownie.'
+        unavailable: 'Ponowna płatność nie jest dostępna dla tego zamówienia.'
+        error: 'Nie udało się rozpocząć płatności. Spróbuj ponownie.'
