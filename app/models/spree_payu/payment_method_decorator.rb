@@ -19,6 +19,12 @@ module SpreePayu
       base.preference :image_url, :string
     end
 
+    # The storefront picks the icon and the checkout group from these, so the
+    # Store API shows them (payment method `public_preferences`).
+    def public_preference_keys
+      (super + %i[payment_method_type image_url]).uniq
+    end
+
     def available_for_order?(order)
       return false unless super
       return false if below_min_payment_amount?(order)

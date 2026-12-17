@@ -1,7 +1,7 @@
 Spree PayU
 ====================
 
-PayU payment system for Spree (>= 5.0.0). Allows to define separately following payment methods:
+PayU payment system for Spree 6.1 (branch `spree-6`; Spree 5 on `develop`). Allows to define separately following payment methods:
 - PayU
 - Payu Installment
   - Polish payments only
@@ -36,7 +36,16 @@ You'll have to set the following parameters:
   * return_url
   * return_status_url
 
-In Spree Admin zone you have to create new payment method and select *Spree::Gateway::Payu* as a provider.
+Create a payment method of type *Spree::Gateway::Payu* (dashboard or Admin API).
+
+Spree 6
+=======
+
+See `docs/SPREE6.md` (flow, statuses, Store API endpoints for the storefront) and
+`docs/SPREE6-HOST.md` (host application changes). After upgrading run
+`bin/rails spree_payu:metadata:backfill`.
+
+Tests: `bundle exec rake test_app && bundle exec rspec` (Postgres, database `spree6_payu_test`).
 I recommend to test it first - just select *test mode* in payment method settings and it will use sandbox platform instead of the production one.
 
 Official Docs Reference
