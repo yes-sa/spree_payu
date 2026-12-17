@@ -5,6 +5,11 @@
 # fields on payments left the supported list in 6.1), so the values live under
 # metadata['payu'][key]. The 5.x custom fields ("metafields") with the same
 # `payu.<key>` names are copied there by `rake spree_payu:metadata:backfill`.
+#
+# Payments older still kept the values at the top level of public_metadata
+# (`token`, `payment_url`, `pay_method`); Spree 6's ConsolidateMetadataColumns
+# migration folds public_metadata into `metadata`, so they are read from the top
+# level of metadata when the `payu` section has none.
 class PayuMetafield
   NAMESPACE = 'payu'
 
@@ -30,10 +35,16 @@ class PayuMetafield
   end
 
   def read_from(payment)
-    metadata = payment.metadata.to_h
-    section = metadata[NAMESPACE] || metadata[NAMESPACE.to_sym]
+    metadata = payment.metadata.to_h.with_indifferent_access
+    section = metadata[NAMESPACE]
     value = section.to_h.with_indifferent_access[key] if section.respond_to?(:to_h)
-    value.presence
+    value.presence || legacy_value(metadata)
+  end
+
+  # The pre-metafield 5.x value (top level of the former public_metadata).
+  def legacy_value(metadata)
+    value = metadata[key]
+    value.is_a?(String) ? value.strip.presence : nil
   end
 
   # Blank values are skipped, so an unknown pay method never wipes a stored one.

@@ -23,6 +23,16 @@ RSpec.describe SpreePayu::PaymentDecorator do
     payment
   end
 
+  # An older 5.x payment: the PayU data at the top level of public_metadata,
+  # folded into metadata by Spree's ConsolidateMetadataColumns migration.
+  def public_metadata_payment(token:)
+    SpreePayu::DeferredRegistration.during do
+      create(:payment, order: order, payment_method: payment_method, amount: order.total, status: 'pending',
+                       response_code: nil,
+                       metadata: { 'token' => token, 'payment_url' => 'https://older.example/pay', 'order_id' => token })
+    end
+  end
+
   describe '.find_by_payu_token' do
     it 'finds by response_code and by the PayU metadata' do
       by_code = create_payu_payment(order: order, payment_method: payment_method, token: 'A1')
@@ -50,6 +60,19 @@ RSpec.describe SpreePayu::PaymentDecorator do
       expect(payment.response_code).to eq('LEGACY-1')
       expect(payment.metadata['payu']).to eq('token' => 'LEGACY-1', 'payment_url' => 'https://legacy.example/pay',
                                              'pay_method' => 'blik')
+    end
+  end
+
+  describe 'payment from before the 5.x metafields' do
+    it 'is found by its token and reads its PayU data' do
+      payment = public_metadata_payment(token: 'OLDER-1')
+
+      found = Spree::Payment.find_by_payu_token('OLDER-1')
+
+      expect(found).to eq(payment)
+      expect(found.payu.token).to eq('OLDER-1')
+      expect(found.payu.payment_url).to eq('https://older.example/pay')
+      expect(found.payu.pay_method).to be_nil
     end
   end
 
@@ -100,6 +123,16 @@ RSpec.describe SpreePayu::PaymentDecorator do
       payment.reload
       expect(payment.response_code).to eq('LEGACY-2')
       expect(payment.metadata.dig('payu', 'payment_url')).to eq('https://legacy.example/pay')
+    end
+
+    it 'moves the top-level keys of an older payment under metadata["payu"]' do
+      payment = public_metadata_payment(token: 'OLDER-2')
+
+      expect { task.invoke }.to output(/copied 1, already present 0, response codes set 1/).to_stdout
+
+      payment.reload
+      expect(payment.metadata['payu']).to eq('token' => 'OLDER-2', 'payment_url' => 'https://older.example/pay')
+      expect(payment.response_code).to eq('OLDER-2')
     end
 
     it 'is re-runnable' do

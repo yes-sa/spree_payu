@@ -10,13 +10,15 @@ module SpreePayu
       # registered when the order is placed (Spree::Gateway::Payu#authorize).
       base.after_commit :register_at_payu, on: :create, if: :register_at_payu_on_create?
 
-      # Payments holding a PayU order id, from response_code (Spree 6) or the
-      # PayU metadata.
+      # Payments holding a PayU order id, from response_code (Spree 6), the
+      # PayU metadata, or the top-level `token` an older 5.x payment kept in
+      # public_metadata (folded into metadata by Spree's migration).
       base.scope :by_payu_token, lambda { |token|
         payu_methods = Spree::PaymentMethod.unscoped.where(type: SpreePayu::PAYMENT_METHOD_CLASS_NAMES).select(:id)
         payu_payments = where(payment_method_id: payu_methods)
         payu_payments.where(response_code: token.to_s).
-          or(payu_payments.where("#{table_name}.metadata -> 'payu' ->> 'token' = ?", token.to_s))
+          or(payu_payments.where("#{table_name}.metadata -> 'payu' ->> 'token' = ?", token.to_s)).
+          or(payu_payments.where("#{table_name}.metadata ->> 'token' = ?", token.to_s))
       }
     end
 
