@@ -31,6 +31,6 @@ Gem::Specification.new do |s|
   spree_version =  ['~> 5.1', '>= 5.1.4']
   s.add_dependency 'spree_admin', spree_version
   s.add_dependency 'spree_core', spree_version
-  s.add_dependency 'spree_auth_devise'
+  s.add_dependency 'spree_extension'
   s.add_dependency  'bigdecimal'
 end
